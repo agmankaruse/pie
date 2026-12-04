@@ -19,6 +19,7 @@ members = [
     "naive-baseline",
     "working-set-handles",
     "naive-masked",
+    "paired-moe-prefill",
     "prefix-tree-kv-cache",
     "repetition-penalty",
     "dry-repetition-penalty",
