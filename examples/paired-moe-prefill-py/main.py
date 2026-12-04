@@ -4,7 +4,7 @@ from contextlib import closing
 
 from inferlet import chat, model
 from inferlet.eta import ForwardPass, Pipeline, StateGeometry, WorkingSet
-from inferlet.eta import intrinsics, reduce_argmax, reshape
+from inferlet.eta import intrinsics, iota, reduce_argmax, reshape
 
 
 class BranchPass:
@@ -36,14 +36,16 @@ class BranchPass:
             pipe.submit(self.forward)
 
 
-def fork_prefix(tokens: list[int]) -> tuple[WorkingSet, WorkingSet]:
+async def fork_prefix(tokens: list[int]) -> tuple[WorkingSet, WorkingSet]:
     root = WorkingSet()
     warm = ForwardPass()
     warm.embed(tokens)
     warm.state([root], StateGeometry.folding())
+    ready = warm.epilogue(lambda: iota(1))
     with closing(Pipeline()) as pipe:
         pipe.submit(warm)
-        # The fork is ordered after the prefill on this pipeline.
+        # A new pipeline can claim the children after the prefix fire settles.
+        await ready.take_scalar()
         return root.fork(pipe), root.fork(pipe)
 
 
@@ -59,7 +61,7 @@ async def main(input: dict) -> dict:
     if not root_tokens or not left or not right:
         raise ValueError("the prefix and both continuations need at least one token")
 
-    a, b = fork_prefix(root_tokens)
+    a, b = await fork_prefix(root_tokens)
 
     if mode == "packed":
         pair = BranchPass([(a, left), (b, right)])

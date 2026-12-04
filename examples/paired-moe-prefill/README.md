@@ -8,7 +8,7 @@ The Rust and Python inferlets prefill one prompt, then predict the next token fo
 | `serial` | Submit the left branch, wait for its result, then submit the right branch. |
 | `queued` | Submit the branches on separate pipelines before reading either result. The worker chooses the execution order. |
 
-The prefix pass folds its state and forks both children on that same pipeline. Forking waits for the prefix writes it needs, so this pass has no logits epilogue or host token read. Each suffix writes its own state. Its epilogue reduces logits on the device and sends back one ID per lane. The prefix and each suffix are encoded separately in every mode. Include a leading space in a suffix when it belongs to the continuation.
+The prefix pass folds its state and publishes one completion value from its epilogue. After that value arrives, the inferlet forks both children and closes the prefix pipeline. The suffix pipelines can then claim their working sets. Each suffix epilogue reduces logits on the device and sends back one ID per lane. The prefix and each suffix are encoded separately in every mode. Include a leading space in a suffix when it belongs to the continuation.
 
 ## Run either implementation
 

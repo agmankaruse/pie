@@ -84,7 +84,7 @@ impl BranchPass {
     }
 }
 
-fn fork_prefix(tokens: &[u32]) -> Result<(WorkingSet, WorkingSet)> {
+async fn fork_prefix(tokens: &[u32]) -> Result<(WorkingSet, WorkingSet)> {
     let root = WorkingSet::new();
     let pipe = Pipeline::new();
     let warm = ForwardPass::new();
@@ -93,8 +93,11 @@ fn fork_prefix(tokens: &[u32]) -> Result<(WorkingSet, WorkingSet)> {
     let ids: Vec<i32> = tokens.iter().map(|&t| t as i32).collect();
     warm.embed(&Channel::from(ids), &Channel::from([0u32, end]))?;
     warm.state(&[&root], StateGeometry::folding())?;
+    let ready = Channel::new([1], dtype::u32);
+    warm.epilogue(move || ready.put(iota(1)));
     warm.submit(&pipe)?;
-    // The fork is ordered after the prefill on this pipeline.
+    // A new pipeline can claim the children after the prefix fire settles.
+    ready.take_host::<u32>().await?;
     let children = (root.fork(&pipe)?, root.fork(&pipe)?);
     pipe.close();
     Ok(children)
@@ -110,7 +113,7 @@ async fn main(input: Input) -> Result<Output> {
         return Err("the prefix and both continuations need at least one token".into());
     }
 
-    let (a, b) = fork_prefix(&prefix)?;
+    let (a, b) = fork_prefix(&prefix).await?;
 
     let next_ids = if input.mode == Mode::Packed {
         let pair = BranchPass::new(&[(&a, &left), (&b, &right)])?;
