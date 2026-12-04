@@ -100,6 +100,7 @@ __all__ = [
     "rng",
     "normal",
     "mask_apply",
+    "mask_apply_packed",
     "causal_mask",
     "sliding_window_mask",
     "sink_window_mask",
@@ -860,6 +861,13 @@ def mask_apply(logits, mask) -> Tensor:
     im, _ = _materialize(_to_arg(mask))
     sink = _Traced(tyl)
     return Tensor.node(ir.expand_mask_apply(sink.push, il, im), tyl)
+
+
+def mask_apply_packed(logits, words) -> Tensor:
+    """Mask the last axis with one bit per column, shared across rows."""
+    il, tyl = _materialize(_to_arg(logits))
+    iw, _ = _materialize(_to_arg(words))
+    return Tensor.node(emit(Op.binary(tags.MASK_APPLY_PACKED, il, iw), (tyl,)), tyl)
 
 
 def _append_mask_axis(shape: Shape, length: int) -> Shape:
