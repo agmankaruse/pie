@@ -137,6 +137,7 @@ class Channel:
         pending, self._pending = self._pending, None
         if "capacity" in pending:
             self._dsl.capacity(pending["capacity"])
+        self._dsl.state.queued = pending.get("queued", False)
         self._dsl.put_tensor(value)
 
     @property
@@ -189,6 +190,16 @@ class Channel:
         if self._dsl.state.host is not None:
             raise TraceError("capacity must be set before the channel is used")
         self._dsl.capacity(n)
+        return self
+
+    def queued(self) -> "Channel":
+        """keep this channel on the device for a later pass to consume"""
+        if self._dsl is None:
+            self._pending["queued"] = True
+        elif self._dsl.state.host is not None:
+            raise TraceError("queued must be set before the channel is used")
+        else:
+            self._dsl.state.queued = True
         return self
 
     @property

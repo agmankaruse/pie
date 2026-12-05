@@ -1628,13 +1628,18 @@ impl Shell {
         super::btrace::mark("lanes");
         let page_size = u64::from(self.pools.paging().page_size).max(1);
         let kv_less = self.page_tables == 0;
+        let uses_kv = |lane: usize| !kv_less_seats[lane];
+        let kv_seats = seats
+            .iter()
+            .zip(&tables)
+            .enumerate()
+            .filter_map(|(lane, seat)| uses_kv(lane).then_some(seat));
         let demand = Demand {
             kv_pages: if kv_less {
                 0
             } else {
-                seats
-                    .iter()
-                    .zip(&tables)
+                kv_seats
+                    .clone()
                     .map(|(seat, table)| {
                         let after = u64::from(seat.have).saturating_add(u64::from(seat.rows));
                         let pages = after.div_ceil(page_size).max(1);
@@ -1660,7 +1665,7 @@ impl Shell {
             workspace: 0,
         };
         let mut kv_ranges: Vec<(u64, u64)> = Vec::new();
-        for (seat, table) in seats.iter().zip(&tables).filter(|_| !kv_less) {
+        for (seat, table) in kv_seats.filter(|_| !kv_less) {
             let after = u64::from(seat.have).saturating_add(u64::from(seat.rows));
             let pages = after.div_ceil(page_size).max(1);
             if table.is_empty() {
@@ -2064,6 +2069,10 @@ impl Shell {
 
         let indptr_host = kv::indptr(&seats)?;
         let table_refs: Vec<&[u32]> = tables.iter().map(std::convert::AsRef::as_ref).collect();
+        let geometry = |refs: &[&[u32]]| {
+            poem_exec::store::kv::geometry_for_lanes(&paging, &seats, refs, uses_kv)
+                .map_err(Fault::from)
+        };
         let mut geometries = (0..self.page_tables)
             .map(|table| match self.pools.geometry_window(table) {
                 Some(window) => {
@@ -2071,9 +2080,9 @@ impl Shell {
                         .get(window)
                         .map(|tables| tables.iter().map(Vec::as_slice).collect())
                         .unwrap_or_default();
-                    kv::geometry_with(&paging, &seats, &refs)
+                    geometry(&refs)
                 }
-                None => kv::geometry_with(&paging, &seats, &table_refs),
+                None => geometry(&table_refs),
             })
             .collect::<Result<Vec<_>>>()?;
         super::btrace::mark("page_arith");
@@ -2575,7 +2584,7 @@ impl Shell {
                     fold_at: fold_at[row.source as usize].filter(|_| fold.is_none()),
                     end: rs_ends[row.source as usize],
                 };
-                let Some(table) = placed else {
+                let Some(table) = placed.filter(|_| !lanes[row.source as usize].kv_less) else {
                     return report;
                 };
                 let unsigned = |values: &[i32]| values.iter().map(|&v| v as u32).collect();

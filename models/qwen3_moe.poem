@@ -218,21 +218,31 @@ TRANSFORMERS = [
 # to the attention's output.
 
 def forward(m, inputs):
+    switch("reading", ["text", "hidden", "head"])
+    head = switch_is("reading", "head")
+    head_inputs = inputs.on(head)
+    inputs = inputs.on(~head)
     positions = inputs.positions()
     y = ops.gather.embed(inputs.tokens(), m.embed, m.vocab)
-    routes = inputs.adapter_routes()
+    routes = inputs.on(fact.has(fact.Adapter)).adapter_routes()
 
     def block(l, w, y):
         x = ops.elemwise.rmsnorm(y, w.attn_norm, m.eps)
-        o = attention(x, inputs, m, w, positions, qk_norm = "head")
+        o = attention(x, inputs, m, w, positions, qk_norm = "head").on(~head)
         y = ops.elemwise.residual_add(corrected(x, o, w, routes), y)
         x = ops.elemwise.rmsnorm(y, w.mlp_norm, m.eps)
         return ops.elemwise.residual_add(moe(x, m, w), y)
 
     y = inputs.fold_layers(m.layers, y, block)
     x = ops.elemwise.rmsnorm(y, m.final_norm, m.eps)
-    x = ops.gather.gather_rows(x, inputs.readout_rows())
-    output("logits", ops.linear.lm_head(x, m.head))
+    text = switch_is("reading", "text")
+    rows = ops.gather.gather_rows(x.on(text), inputs.on(text).readout_rows())
+    output("logits", ops.linear.lm_head(rows, m.head))
+    output("hidden", x.on(switch_is("reading", "hidden")))
+
+    supplied = head_inputs.input("hidden", dtype.bf16, "row", m.hidden)
+    supplied = ops.gather.gather_rows(supplied, head_inputs.readout_rows())
+    output("head_logits", ops.linear.lm_head(supplied, m.head))
 
 def moe(x, m, w):
     """`m.top_k` of `m.experts`, weighted by the router's softmax over them."""

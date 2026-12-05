@@ -46,6 +46,7 @@ class ChannelState:
     host_reads: int = 0
     desc_takes: int = 0
     desc_reads: int = 0
+    queued: bool = False
     # The bridge's host-side handle for this channel (the WIT resource),
     # created on first host use. Opaque to the trace.
     host: Any = None

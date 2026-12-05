@@ -291,6 +291,7 @@ class Builder:
                 and not has_host_put
                 and not st.seeded
                 and not st.has_seed
+                and not st.queued
             )
             # A seeded channel the pass only reads (a descriptor, or a program
             # `read` such as a control word) is a latest-value cell replaceable
