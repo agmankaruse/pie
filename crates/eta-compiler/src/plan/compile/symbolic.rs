@@ -311,8 +311,8 @@ pub(crate) fn set_first_symbolic(ty: &mut SymbolicType, extent: SymbolicExtent) 
     }
 }
 
-/// A float output whose rows are the readout rows reads as many rows as the
-/// pass samples.
+/// Lane 0 alone can read the whole sampled plane. If a program addresses
+/// lanes separately, each read keeps its own (possibly different) row count.
 pub(crate) fn symbolic_output_type(
     bound: &BoundTrace,
     index: u16,
@@ -323,7 +323,12 @@ pub(crate) fn symbolic_output_type(
     let readout = bound
         .output(&bound.container.names, index, lane)
         .is_some_and(|decl| decl.readout && decl.dtype == Dtype::F32);
-    if readout && ty.rank() >= 2 {
+    if readout && ty.rank() >= 2 && lane == 0 {
+        if bound.lanes.len() > 1 && bound.container.stages.iter().flat_map(|s| &s.ops).any(|op| {
+            matches!(op, Op::Output { index: other, lane, .. } if *other == index && *lane > 0)
+        }) {
+            return ty;
+        }
         ty.dims[0] = Dimension::Symbolic(SymbolicExtent::SampledRows);
     }
     ty
