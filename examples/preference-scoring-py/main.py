@@ -1,6 +1,8 @@
-"""score both answers in a preference pair with a frozen reference model"""
+"""Score preference pairs or evaluate next-token loss on independent sequences."""
 
 import json
+import math
+from collections import deque
 from dataclasses import dataclass
 from functools import partial
 
@@ -27,7 +29,7 @@ from inferlet.eta import (
 class Span:
     """consecutive predictions from one answer"""
 
-    pair: int
+    sample: int
     answer: str
     state: WorkingSet
     inputs: list[int]
@@ -57,32 +59,52 @@ def output_decl(reading, name):
     raise ValueError(f"model does not expose {name} for {reading or 'default'} scoring")
 
 
-async def blocks(pairs, pipe, vocab, block_rows, lane_rows, max_lanes):
+def samples(args, vocab):
+    if ("pairs" in args) == ("sequences" in args):
+        raise ValueError("supply either pairs or sequences")
+    corpus = "sequences" in args
+    items = args["sequences"] if corpus else args["pairs"]
+    if isinstance(items, str):
+        items = json.loads(items)
+    if not isinstance(items, list):
+        raise TypeError("expected a list of pairs or sequences")
+    if corpus and not items:
+        raise ValueError("expected at least one sequence")
+    for index, item in enumerate(items):
+        if corpus:
+            ids = tokens(model.encode(item) if isinstance(item, str) else item, vocab)
+            if len(ids) < 2:
+                raise ValueError("each sequence needs at least two tokens")
+            yield index, ids[:1], {"text": ids[1:]}
+        else:
+            prefix = tokens(item["prompt"], vocab)
+            if not prefix:
+                raise ValueError("each pair needs at least one prompt token")
+            yield index, prefix, {key: tokens(item[key], vocab) for key in ("chosen", "rejected")}
+
+
+async def blocks(items, pipe, block_rows, lane_rows, max_lanes):
     """pack answer rows while keeping each continuation on its own working set"""
     pending = []
     space = block_rows
-    for index, pair in enumerate(pairs):
-        prefix = tokens(pair["prompt"], vocab)
-        if not prefix:
-            raise ValueError("each pair needs at least one prompt token")
-        choices = [(key, tokens(pair[key], vocab)) for key in ("chosen", "rejected")]
-        if not any(answer for _, answer in choices):
+    for index, prefix, choices in items:
+        if not any(choices.values()):
             continue
 
         parent = WorkingSet()
         # the last prompt token predicts the first token of either answer
         for start in range(0, len(prefix) - 1, block_rows):
             prefill = ForwardPass()
-            prefill.embed(prefix[start:min(start + block_rows, len(prefix) - 1)])
+            prefill.embed(prefix[start : min(start + block_rows, len(prefix) - 1)])
             prefill.state([parent], StateGeometry.folding())
             done = prefill.epilogue(lambda: constant([1], dtype.i32))
             pipe.submit(prefill)
             await done.take_scalar()
 
-        for key, answer in choices:
+        for key, answer in choices.items():
             if not answer:
                 continue
-            state = parent.fork(pipe)
+            state = parent.fork(pipe) if len(choices) > 1 else parent
             inputs = [prefix[-1]] + answer[:-1]
             start = 0
             while start < len(answer):
@@ -112,13 +134,29 @@ def answer_pass(spans, start=0, end=None):
     return fwd
 
 
-def sum_scores(name, targets, lanes, rows_per_lane, vocab):
-    """sum the observed token log probabilities for each answer"""
+def sum_scores(name, targets, lanes, rows_per_lane, vocab, first=0):
     count = lanes * rows_per_lane
-    logits = intrinsics.output_rows(0, name, count)
+    logits = intrinsics.output_rows(first, name, count)
     rows = log_softmax(reshape(logits, [count, vocab]))
     chosen = scalar_gather(rows, targets.take())
     return reduce_sum(reshape(chosen, [lanes, rows_per_lane]))
+
+
+def submit_packed(pipe, spans, vocab):
+    """Keep unequal lengths in one ordinary forward pass."""
+    fwd = answer_pass(spans)
+    count = sum(len(span.targets) for span in spans)
+    fwd.readout(Channel.from_(range(count), dtype.u32))
+    targets = [Channel.from_(span.targets, dtype.u32) for span in spans]
+    totals = [(span, Channel([1], dtype.f32)) for span in spans]
+
+    @fwd.epilogue
+    def collect():
+        for lane, (span, total) in enumerate(totals):
+            total.put(sum_scores("logits", targets[lane], 1, len(span.targets), vocab, lane))
+
+    pipe.submit(fwd)
+    return totals
 
 
 async def full_scores(pipe, spans, vocab):
@@ -133,7 +171,9 @@ async def full_scores(pipe, spans, vocab):
         fwd.readout(Channel.from_(range(len(ids)), dtype.u32))
         targets = Channel.from_(ids, dtype.u32)
 
-        scores = fwd.epilogue(partial(sum_scores, "logits", targets, len(lanes), end - start, vocab))
+        scores = fwd.epilogue(
+            partial(sum_scores, "logits", targets, len(lanes), end - start, vocab)
+        )
         pipe.submit(fwd)
         for lane, score in zip(lanes, await scores.take_host()):
             totals[lane] += score
@@ -159,14 +199,13 @@ def submit_head(pipe, cell, ids, vocab):
     return score
 
 
-async def tiled_scores(pipe, spans, width, head_rows, vocab):
-    """run the experts once and score the hidden rows a tile at a time"""
+def submit_trunk(pipe, spans, width, head_rows):
     trunk = answer_pass(spans)
     tiles = []
     for lane, span in enumerate(spans):
         trunk.switch(lane, "reading", "hidden")
         for start in range(0, len(span.targets), head_rows):
-            ids = span.targets[start:start + head_rows]
+            ids = span.targets[start : start + head_rows]
             tiles.append((lane, start, ids, Channel([len(ids), width], dtype.f32).queued()))
 
     @trunk.epilogue
@@ -180,45 +219,88 @@ async def tiled_scores(pipe, spans, width, head_rows, vocab):
             cell.put(gather(rows[lane], iota(len(ids)) + start))
 
     pipe.submit(trunk)
-    pending = [(lane, submit_head(pipe, cell, ids, vocab)) for lane, _, ids, cell in tiles]
-    totals = [0.0] * len(spans)
-    for lane, score in pending:
-        totals[lane] += await score.take_scalar()
-    return totals
+    return tiles
+
+
+async def accumulate(pending, results):
+    for span, score in pending:
+        results[span.sample][span.answer] += await score.take_scalar()
+
+
+async def round_robin(items, pipes, block_rows, lane_rows, max_lanes):
+    streams = deque(
+        (pipe, blocks(items[i :: len(pipes)], pipe, block_rows, lane_rows, max_lanes))
+        for i, pipe in enumerate(pipes)
+    )
+    while streams:
+        pipe, stream = streams.popleft()
+        spans = await anext(stream, None)
+        if spans is None:
+            pipe.park()
+            continue
+        streams.append((pipe, stream))
+        yield pipe, spans
 
 
 async def main(input: dict) -> dict:
-    """return the summed log probability of each chosen and rejected answer"""
-    pairs = input["pairs"]
-    if isinstance(pairs, str):
-        pairs = json.loads(pairs)
-    if not isinstance(pairs, list):
-        raise TypeError("pairs must be a list of prompt, chosen and rejected token sequences")
-    mode = input.get("mode", "tiled")
+    vocab = model.output_vocab_size()
+    items = list(samples(input, vocab))
+    mode = input.get("mode", "packed" if "sequences" in input else "tiled")
+    schedule = input.get("schedule", "serial")
+    if schedule not in ("serial", "split", "interleaved"):
+        raise ValueError("schedule must be serial, split or interleaved")
+    if mode == "full" and schedule != "serial":
+        raise ValueError("use packed or tiled with a two-group schedule")
     block_rows = min(positive(input.get("block_rows", 512), "block_rows"), model.max_pass_rows())
     max_lanes = positive(input.get("max_lanes", 2), "max_lanes")
-    vocab = model.output_vocab_size()
     if mode == "tiled":
         hidden = output_decl("hidden", "hidden")
         head_rows = positive(input.get("head_rows", 32), "head_rows")
         head_rows = min(head_rows, block_rows, output_decl("head", "head_logits").max_rows)
         lane_rows = hidden.max_rows
-    elif mode == "full":
+    elif mode in ("packed", "full"):
         lane_rows = output_decl(None, "logits").max_rows
         block_rows = min(block_rows, lane_rows)
     else:
-        raise ValueError("mode must be tiled or full")
+        raise ValueError("mode must be packed, tiled or full")
 
-    results = [{"chosen": 0.0, "rejected": 0.0} for _ in pairs]
-    pipe = Pipeline()
+    results = [dict.fromkeys(choices, 0.0) for _, _, choices in items]
+    groups = 1 if schedule == "serial" else 2
+    pipes = [Pipeline() for _ in range(groups)]
+    pending = []
     try:
-        async for spans in blocks(pairs, pipe, vocab, block_rows, lane_rows, max_lanes):
+        async for pipe, spans in round_robin(items, pipes, block_rows, lane_rows, max_lanes):
+            if mode == "full":
+                for span, score in zip(spans, await full_scores(pipe, spans, vocab)):
+                    results[span.sample][span.answer] += score
+                continue
             if mode == "tiled":
-                scores = await tiled_scores(pipe, spans, hidden.width, head_rows, vocab)
+                tiles = submit_trunk(pipe, spans, hidden.width, head_rows)
             else:
-                scores = await full_scores(pipe, spans, vocab)
-            for span, score in zip(spans, scores):
-                results[span.pair][span.answer] += score
+                scores = submit_packed(pipe, spans, vocab)
+
+            # Put the next forward pass in flight before taking the previous scores.
+            if pending:
+                await accumulate(pending, results)
+            if mode == "tiled":
+                scores = [
+                    (spans[lane], submit_head(pipe, cell, ids, vocab))
+                    for lane, _, ids, cell in tiles
+                ]
+            if schedule == "interleaved":
+                pending = scores
+            else:
+                await accumulate(scores, results)
+        await accumulate(pending, results)
     finally:
-        pipe.close()
+        for pipe in pipes:
+            pipe.close()
+    if "sequences" in input:
+        counts = [len(choices["text"]) for _, _, choices in items]
+        log_probs = [r["text"] for r in results]
+        return {
+            "log_probs": log_probs,
+            "tokens_per_sequence": counts,
+            "log_perplexity": -math.fsum(log_probs) / sum(counts),
+        }
     return {"scores": results}
