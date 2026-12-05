@@ -433,6 +433,16 @@ pub fn geometry(paging: &Paging, seats: &[Seat]) -> Result<Geometry> {
 }
 
 pub fn geometry_with(paging: &Paging, seats: &[Seat], tables: &[&[u32]]) -> Result<Geometry> {
+    geometry_for_lanes(paging, seats, tables, |_| true)
+}
+
+/// Keep every lane's row offsets, but name KV pages only for lanes that use the cache.
+pub fn geometry_for_lanes(
+    paging: &Paging,
+    seats: &[Seat],
+    tables: &[&[u32]],
+    uses_kv: impl Fn(usize) -> bool,
+) -> Result<Geometry> {
     let rows: u64 = seats.iter().map(|s| u64::from(s.rows)).sum();
     let mut out = Geometry {
         indptr: Vec::with_capacity(seats.len() + 1),
@@ -445,6 +455,17 @@ pub fn geometry_with(paging: &Paging, seats: &[Seat], tables: &[&[u32]]) -> Resu
     out.indptr.push(0);
 
     for (lane, seat) in seats.iter().enumerate() {
+        if !uses_kv(lane) {
+            out.indptr
+                .push(narrow(out.indices.len() as u64, "kv indptr")?);
+            out.last_page_len.push(0);
+            out.kv_len.push(0);
+            out.write_page
+                .extend(std::iter::repeat_n(-1, seat.rows as usize));
+            out.write_offset
+                .extend(std::iter::repeat_n(-1, seat.rows as usize));
+            continue;
+        }
         let table = tables.get(lane).copied().unwrap_or(&[]);
         let after = u64::from(seat.have) + u64::from(seat.rows);
         let pages = after.div_ceil(u64::from(paging.page_size)).max(1);

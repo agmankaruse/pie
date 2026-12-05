@@ -18,20 +18,67 @@ fn channel(shape: Shape, dtype: Dtype, role: HostRole, seeded: bool) -> ChannelD
     }
 }
 
+fn logits(vocab: u32) -> OutputDecl {
+    OutputDecl {
+        name: "logits".into(),
+        axis: Axis::Row,
+        width: vocab,
+        dtype: Dtype::F32,
+        layers: 0,
+        readout: true,
+    }
+}
+
 fn served(c: TraceContainer, vocab: u32) -> BoundTrace {
-    bind(
-        c,
-        vec![vec![OutputDecl {
-            name: "logits".into(),
-            axis: Axis::Row,
-            width: vocab,
-            dtype: Dtype::F32,
-            layers: 0,
-            readout: true,
-        }]],
-        EngineCaps::default(),
-    )
-    .unwrap()
+    bind(c, vec![vec![logits(vocab)]], EngineCaps::default()).unwrap()
+}
+
+#[test]
+fn separate_readouts_keep_each_lanes_row_count() {
+    let readouts = |counts: &[u32]| {
+        let mut channels = Vec::new();
+        let mut ops = Vec::new();
+        for (lane, &count) in counts.iter().enumerate() {
+            let shape = Shape::matrix(count, 32);
+            channels.push(channel(shape, Dtype::F32, HostRole::Reader, false));
+            ops.push(Op::Output {
+                index: 0,
+                lane: lane as u32,
+                shape,
+                dtype: Dtype::F32,
+            });
+            ops.push(Op::ChanPut {
+                chan: lane as u32,
+                value: lane as u32,
+            });
+        }
+        let container = TraceContainer {
+            names: vec!["logits".into()],
+            channels,
+            stages: vec![StageProgram {
+                stage: Stage::Epilogue,
+                ops,
+            }],
+            ..TraceContainer::default()
+        };
+        let lanes = vec![vec![logits(32)]; 2];
+        let bound = bind(container, lanes, EngineCaps::default()).unwrap();
+        compile_stage(&bound, Stage::Epilogue)
+            .unwrap()
+            .normalized
+            .value_types
+            .iter()
+            .map(|ty| ty.dims[0])
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        readouts(&[3, 5]),
+        [Dimension::Static(3), Dimension::Static(5)]
+    );
+    assert_eq!(
+        readouts(&[8]),
+        [Dimension::Symbolic(SymbolicExtent::SampledRows)]
+    );
 }
 
 pub(super) fn program(prefix_constant: u32, global_channel_offset: usize) -> BoundTrace {

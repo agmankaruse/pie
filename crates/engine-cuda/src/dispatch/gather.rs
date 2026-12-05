@@ -406,7 +406,8 @@ impl Run<'_> {
             }
             Gather::Rows { x, rows, y } => gather::gather_rows(
                 self.ctx(),
-                self.tensor(*x),
+                // Readout indices already include the window's starting row.
+                self.fire_wide(*x),
                 self.tensor(*rows),
                 &mut self.tensor(*y),
             ),
